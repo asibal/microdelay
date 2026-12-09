@@ -1,4 +1,4 @@
-# delay1
+# Micro Delay
 
 A Resona module: C++ that runs on the Resona Box, and on your desktop in Resona Lab.
 

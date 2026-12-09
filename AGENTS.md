@@ -1,6 +1,6 @@
 # delay1 — an algorithm pack for the Resona Box
 
-You are working on a Resona **algorithm pack** (`org.example.delay1`): sound processing that is a whole preset on
+You are working on a Resona **algorithm pack** (`org.tonio.delay`): sound processing that is a whole preset on
 a Resona Box: a preset is either the factory chain (Gate, Comp, Resona, NAM, Cab) or one RPK. It
 is built into a `.rpk` file and stored in the box's user area.
 

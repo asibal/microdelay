@@ -1,12 +1,11 @@
 {
-  "name": "delay1",
-  "id": "org.example.delay1",
+  "name": "Micro Delay",
+  "id": "org.tonio.delay",
   "version": "0.1.0",
   "api": 1,
-  "description": "",
+  "description": "Lightweight digital delay meant to be used inside RBOX95 Multi FX Box App for the Resona Box",
+  "kind": "effect",
   "sources": [
-    "src/dsp.cpp",
-    "src/ui.cpp",
     "src/main.cpp"
   ]
 }

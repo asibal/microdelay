@@ -1,93 +1,143 @@
-// main.cpp: the glue between the module interface and your code. You rarely change it.
-//
-//   dsp.cpp    the algorithm: dsp_init, dsp_param, dsp_process
-//   ui.cpp     the screen and the encoders
-//   params.h   the parameters
-#include <resona/math.h>
 #include <resona/module.h>
-#include <resona/parameters.h>
-#include <resona/ui.h>
-
-#include "dsp.h"
-#include "ui.h"
+#include <resona/math.h>
+#include <stdint.h>
 
 namespace {
 
-struct State {
-    Dsp dsp;
-    resona_parameter_inbox changes;
-    Screen screen;
+constexpr uint32_t kMaxDelaySamples = 16384U; /* ~341 ms at 48 kHz (64 KiB) */
+
+enum ParamId {
+    PARAM_TIME = 0,
+    PARAM_FEEDBACK = 1,
+    PARAM_MIX = 2,
+    PARAM_COUNT = 3
 };
 
-void init(void *s, const resona_host *)
-{
-    State *st = static_cast<State *>(s);
-    st->changes = {};
-    dsp_init(st->dsp);
-    screen_init(st->screen, "DELAY1");
-    for (uint32_t i = 0; i < P_COUNT; ++i) {
-        dsp_param(st->dsp, i, kParams[i].def);
-    }
-}
-
-void reset(void *s)
-{
-    dsp_reset(static_cast<State *>(s)->dsp);
-}
-
-void set_param(void *s, uint32_t index, float value)
-{
-    State *st = static_cast<State *>(s);
-    if (index < P_COUNT) {
-        resona_parameter_publish(&st->changes, index, value);
-        screen_set(st->screen, index, value);
-    }
-}
-
-void process(void *s, const float *const *inputs, float *const *outputs, uint32_t frames)
-{
-    const float *in = inputs[0];   // mono: one channel
-    float *out = outputs[0];
-    State *st = static_cast<State *>(s);
-    float values[12];
-    const uint32_t pending = resona_parameter_consume(&st->changes, values);
-    for (uint32_t i=0; i<P_COUNT; ++i)
-        if (pending & (1u<<i)) dsp_param(st->dsp, i, values[i]);
-    dsp_process(st->dsp, in, out, frames);
-    screen_tick(st->screen);
-}
-
-void ui_draw(void *s, const resona_ui *ui)
-{
-    screen_draw(static_cast<const State *>(s)->screen, ui);
-}
-
-void on_event(void *s, const resona_event *e)
-{
-    State *st = static_cast<State *>(s);
-    const int changed = screen_event(st->screen, *e);
-    if (changed >= 0 && changed < (int)P_COUNT) {
-        resona_parameter_publish(&st->changes, (uint32_t)changed, screen_value(st->screen, (uint32_t)changed));
-    }
-}
-
-float get_param(const void *s, uint32_t index)
-{
-    const State *st = static_cast<const State *>(s);
-    return index < (uint32_t)P_COUNT ? screen_value(st->screen, index) : 0.0f;
-}
-
-const resona_module kModule = {
-    RESONA_MODULE_ABI, sizeof(resona_module),
-    "org.example.delay1", "delay1", "0.1.0",
-    RESONA_LAYOUT_MONO, RESONA_RATE_48000,
-    sizeof(State), P_COUNT, kParams, nullptr,
-    init, reset, set_param, process, ui_draw, on_event, get_param,
+struct DelayDsp {
+    float buffer[kMaxDelaySamples];
+    uint32_t write_idx;
+    float sample_rate;
+    float time_ms;
+    float feedback;
+    float mix;
 };
 
-}  // namespace
+static const resona_param kParams[PARAM_COUNT] = {
+    { "TIME",     10.0f,  340.0f, 300.0f, "ms" },
+    { "FEEDBACK",  0.0f,   95.0f,  35.0f, "%"  },
+    { "MIX",       0.0f,  100.0f,  30.0f, "%"  },
+};
 
-extern "C" RESONA_EXPORT const resona_module *resona_module_get(void)
-{
+/* TIME moves in whole milliseconds; the others are continuous. */
+static const resona_param_ext kParamsExt[PARAM_COUNT] = {
+    { RESONA_PARAM_STEPPED, 1.0f, 0, nullptr },
+    { 0, 0.0f, 0, nullptr },
+    { 0, 0.0f, 0, nullptr },
+};
+
+static void delay_init(void *state, const resona_host *host) {
+    auto *d = static_cast<DelayDsp *>(state);
+    for (uint32_t i = 0; i < kMaxDelaySamples; ++i) {
+        d->buffer[i] = 0.0f;
+    }
+    d->write_idx = 0;
+    d->sample_rate = (host && host->sample_rate > 0u) ? static_cast<float>(host->sample_rate) : 48000.0f;
+    d->time_ms = kParams[PARAM_TIME].def;
+    d->feedback = kParams[PARAM_FEEDBACK].def * 0.01f;
+    d->mix = kParams[PARAM_MIX].def * 0.01f;
+}
+
+static void delay_reset(void *state) {
+    auto *d = static_cast<DelayDsp *>(state);
+    for (uint32_t i = 0; i < kMaxDelaySamples; ++i) {
+        d->buffer[i] = 0.0f;
+    }
+    d->write_idx = 0;
+}
+
+static void delay_set_param(void *state, uint32_t id, float value) {
+    auto *d = static_cast<DelayDsp *>(state);
+    switch (id) {
+    case PARAM_TIME:
+        if (value < kParams[PARAM_TIME].min) value = kParams[PARAM_TIME].min;
+        if (value > kParams[PARAM_TIME].max) value = kParams[PARAM_TIME].max;
+        value = static_cast<float>(static_cast<int32_t>(value + 0.5f)); /* whole ms only */
+        if (value > kParams[PARAM_TIME].max) value = kParams[PARAM_TIME].max;
+        d->time_ms = value;
+        break;
+    case PARAM_FEEDBACK:
+        if (value < kParams[PARAM_FEEDBACK].min) value = kParams[PARAM_FEEDBACK].min;
+        if (value > kParams[PARAM_FEEDBACK].max) value = kParams[PARAM_FEEDBACK].max;
+        d->feedback = value * 0.01f;
+        break;
+    case PARAM_MIX:
+        if (value < kParams[PARAM_MIX].min) value = kParams[PARAM_MIX].min;
+        if (value > kParams[PARAM_MIX].max) value = kParams[PARAM_MIX].max;
+        d->mix = value * 0.01f;
+        break;
+    default:
+        break;
+    }
+}
+
+static void delay_process(void *state, const float *const *in, float *const *out, uint32_t frames) {
+    auto *d = static_cast<DelayDsp *>(state);
+    const float *in0 = in[0];
+    float *out0 = out[0];
+    float delay_samples = d->time_ms * 0.001f * d->sample_rate;
+    if (delay_samples < 1.0f) delay_samples = 1.0f;
+    if (delay_samples > static_cast<float>(kMaxDelaySamples - 2U)) {
+        delay_samples = static_cast<float>(kMaxDelaySamples - 2U);
+    }
+
+    uint32_t int_delay = static_cast<uint32_t>(delay_samples);
+    float frac = delay_samples - static_cast<float>(int_delay);
+    float fb = d->feedback;
+    float wet_mix = d->mix;
+    float dry_mix = 1.0f - wet_mix;
+
+    for (uint32_t i = 0; i < frames; ++i) {
+        uint32_t r0 = (d->write_idx + kMaxDelaySamples - int_delay) % kMaxDelaySamples;
+        uint32_t r1 = (r0 + kMaxDelaySamples - 1U) % kMaxDelaySamples;
+        float delayed = d->buffer[r0] + frac * (d->buffer[r1] - d->buffer[r0]);
+
+        float x = in0[i];
+        float next = x + delayed * fb;
+        if (!(next >= -1e30f && next <= 1e30f)) next = 0.0f;
+        d->buffer[d->write_idx] = next;
+        d->write_idx = (d->write_idx + 1U) % kMaxDelaySamples;
+
+        out0[i] = x * dry_mix + delayed * wet_mix;
+    }
+}
+
+} // namespace
+
+static const resona_module kModule = {
+    RESONA_MODULE_ABI,
+    sizeof(resona_module),
+    "org.tonio.delay",
+    "Micro Delay",
+    "0.1.0",
+    RESONA_LAYOUT_MONO,
+    RESONA_RATE_48000,
+    sizeof(DelayDsp),
+    PARAM_COUNT,
+    kParams,
+    kParamsExt,
+    delay_init,
+    delay_reset,
+    delay_set_param,
+    delay_process,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    0,
+    nullptr
+};
+
+extern "C" RESONA_EXPORT const resona_module *resona_module_get(void) {
     return &kModule;
 }
